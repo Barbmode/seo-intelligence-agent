@@ -1,0 +1,731 @@
+name: Nightly SEO Intelligence Agent
+
+on:
+  schedule:
+    # Avoid minute 0 because GitHub can delay or drop scheduled jobs during top-of-hour load.
+    # 10:17 UTC is 6:17 AM ET during daylight saving time.
+    - cron: '17 10 * * *'
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: SEO agent tier to run
+        type: choice
+        options:
+          - Daily
+          - Weekly
+        default: Daily
+      run_mode:
+        description: Weekly run mode
+        type: choice
+        options:
+          - Weekly
+          - Expanded Monthly
+        default: Weekly
+      write_actions:
+        description: "Weekly only: write proposed priority actions to the SEO Actions database"
+        type: boolean
+        default: false
+
+jobs:
+  run-seo-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Run weekly SEO strategy agent
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.tier == 'Weekly' }}
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AGENT_ID: ${{ secrets.SEO_WEEKLY_AGENT_ID }}
+          # Source of truth: the pre-session guard updates the saved weekly managed agent to this model when it drifts.
+          AGENT_MODEL: claude-opus-5-5
+          ENVIRONMENT_ID: env_REDACTED
+          GATEWAY_URL: https://REGION-YOUR_GCP_PROJECT.cloudfunctions.net/seo-data-gateway
+          GATEWAY_API_KEY: ${{ secrets.SEO_GATEWAY_API_KEY }}
+          RUN_MODE: ${{ inputs.run_mode }}
+          WRITE_ACTIONS: ${{ inputs.write_actions }}
+        run: |
+          set -euo pipefail
+          ruby <<'RUBY' > /tmp/seo-weekly-run.sh
+          require "yaml"
+          workflow = YAML.load_file(".github/workflows/seo-intelligence-weekly.yml")
+          run = workflow.fetch("jobs")
+            .fetch("run-weekly-seo-agent")
+            .fetch("steps")
+            .find { |step| step["name"] == "Run weekly SEO strategy agent" }
+            .fetch("run")
+          puts run
+          RUBY
+          bash -n /tmp/seo-weekly-run.sh
+          bash /tmp/seo-weekly-run.sh
+
+      - name: Run SEO analysis agent
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.tier != 'Weekly' }}
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AGENT_ID: agent_REDACTED
+          # Source of truth: the pre-session guard updates the saved daily managed agent to this model when it drifts.
+          AGENT_MODEL: claude-sonnet-5-5
+          ENVIRONMENT_ID: env_REDACTED
+          GATEWAY_URL: https://REGION-YOUR_GCP_PROJECT.cloudfunctions.net/seo-data-gateway
+          GATEWAY_API_KEY: ${{ secrets.SEO_GATEWAY_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          TODAY=$(TZ='America/New_York' date +%Y-%m-%d)
+          RUN_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "Running SEO analysis for $TODAY"
+
+          if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+            echo "Missing ANTHROPIC_API_KEY secret."
+            exit 1
+          fi
+
+          if [ -z "${GATEWAY_API_KEY:-}" ]; then
+            echo "Missing SEO_GATEWAY_API_KEY secret."
+            exit 1
+          fi
+
+          if ! curl -sf "${GATEWAY_URL}/health" > /tmp/seo-gateway-health.json; then
+            echo "SEO Data Gateway health check failed before creating the managed-agent session."
+            exit 1
+          fi
+
+          if ! curl -sf -H "x-api-key: ${GATEWAY_API_KEY}" "${GATEWAY_URL}/notion/read-compact-dailies?days=1&limit=1" > /tmp/seo-readback-preflight.json; then
+            echo "SEO Data Gateway Notion readback preflight failed before creating the managed-agent session."
+            exit 1
+          fi
+
+          RECENT_SEO_CHANGES=$(ruby <<'RUBY'
+          text = File.read("PROJECT_STATUS.md")
+          section = text.split(/^## Recent Changes\s*$/).last.to_s
+          entries = section.split(/^- (?=\d{4}-\d{2}-\d{2} \()/).drop(1).map { |entry| "- #{entry}".strip }
+          keywords = /
+            \bseo\b|
+            canonical|
+            searchaction|
+            search\ template|
+            structured\ data|
+            variant\ url|
+            variant=|
+            country=us|
+            currency=usd|
+            parameterized|
+            indexation|
+            indexing|
+            sitemap|
+            # site-specific keyword and article-slug patterns removed from the published copy
+            meta\ description|
+            faq
+          /ix
+          selected = entries.select do |entry|
+            signal_text = entry.lines.take_while { |line| !line.start_with?("  - key files touched:") }.join
+            signal_text.match?(keywords)
+          end.first(8)
+          puts(selected.empty? ? "- No recent SEO-focused shipped changes found in PROJECT_STATUS.md." : selected.join("\n\n"))
+          RUBY
+          )
+
+          if grep -q 'search_term_string' app/page.tsx; then
+            HOMEPAGE_SEARCHACTION_STATUS='- Homepage still contains `search_term_string` SearchAction markup in `app/page.tsx`.'
+          else
+            HOMEPAGE_SEARCHACTION_STATUS='- Homepage does not contain `search_term_string` SearchAction markup in `app/page.tsx`.'
+          fi
+
+          if grep -Fq 'canonical: `/products/${handle}`' 'app/products/[handle]/page.tsx'; then
+            PRODUCT_CANONICAL_STATUS='- Product detail pages emit `alternates.canonical` to `/products/{handle}` in `app/products/[handle]/page.tsx`.'
+          else
+            PRODUCT_CANONICAL_STATUS='- Product detail page canonical rule not found in `app/products/[handle]/page.tsx`.'
+          fi
+
+          LEARN_CANONICAL_COUNT=$(find app/learn -mindepth 2 -maxdepth 2 -name page.tsx -exec grep -lF 'canonical: `/learn/${currentSlug}`' {} + 2>/dev/null | wc -l | tr -d ' ')
+          LEARN_CANONICAL_STATUS="- Learn article routes with explicit canonical metadata found: ${LEARN_CANONICAL_COUNT}."
+
+          IMPLEMENTED_SEO_CONTROLS=$(printf '%s\n%s\n%s' \
+            "$HOMEPAGE_SEARCHACTION_STATUS" \
+            "$PRODUCT_CANONICAL_STATUS" \
+            "$LEARN_CANONICAL_STATUS")
+
+          INTERNAL_LINK_INDEX=$(ruby <<'RUBY'
+          links = []
+          Dir.glob("app/learn/**/page.tsx").sort.each do |path|
+            route = path.sub(%r{\Aapp}, "").sub(%r{/page\.tsx\z}, "")
+            source = route.empty? ? "/" : route
+            content = File.read(path)
+            content.scan(/href=(?:\{)?["']([^"']+)["'](?:\})?/) do |match|
+              target = match.first
+              next unless target.start_with?("/learn/")
+              links << [source, target.split("#").first]
+            end
+          end
+          links = links.uniq.sort
+          if links.empty?
+            puts "- No hard-coded /learn/ internal links found in article pages."
+          else
+            links.first(120).each do |source, target|
+              puts "- #{source} -> #{target}"
+            end
+            if links.length > 120
+              puts "- ... #{links.length - 120} additional /learn/ internal links omitted from prompt context."
+            end
+          end
+          RUBY
+          )
+
+          cat > /tmp/seo-agent-prompt-template.txt <<'EOF'
+          Today is __TODAY__. Run the daily SEO operations pass.
+
+          GATEWAY_URL: __GATEWAY_URL__
+          GATEWAY_API_KEY_HEADER_VALUE: __GATEWAY_API_KEY__
+          AGENT_ID: __AGENT_ID__
+          AGENT_MODEL: __AGENT_MODEL__
+
+          CRITICAL GATEWAY AUTH / TOOLING RULE:
+          - Do not open gateway URLs with a browser, web fetcher, navigation tool, or any tool that cannot set custom HTTP headers.
+          - Browser-style requests show up as Claude-User and will return 401 Unauthorized because they do not include the required x-api-key header.
+          - Use curl, Python urllib/requests, or another programmable HTTP client for every gateway GET and POST.
+          - Every request must include the exact header `x-api-key: GATEWAY_API_KEY_HEADER_VALUE`, replacing GATEWAY_API_KEY_HEADER_VALUE with the literal key value shown above.
+          - If any gateway request returns 401, treat it as a tooling/auth-header failure, immediately retry the same request with curl or Python and the x-api-key header, and do not stop the briefing.
+
+          === RECENT SHIPPED SEO CHANGES ===
+
+          Treat the following as already implemented unless the Search Console evidence clearly post-dates the ship date by at least 7 days and the issue still persists. If a recommendation matches one of these shipped changes, do NOT present it as a fresh implementation task. Reframe it as a monitoring or validation follow-up instead.
+
+          __RECENT_SEO_CHANGES__
+
+          === CURRENT REPO SEO CONTROLS ===
+
+          Cross-check recommendations against the current repo state below before suggesting implementation work. If a control already exists, recommend verification, validation, or monitoring instead of re-implementing it.
+
+          __IMPLEMENTED_SEO_CONTROLS__
+
+          === CURRENT LEARN INTERNAL LINK INDEX ===
+
+          Use this before recommending internal links between existing Learn articles. If the exact source -> target pair already appears here, do NOT recommend adding it. Reframe any matching item as "validate existing implementation" or "monitor shipped fix" only if Search Console evidence still justifies attention.
+
+          __INTERNAL_LINK_INDEX__
+
+          === DAILY HARDENING CONTRACT FOR WEEKLY ROLLUPS ===
+
+          This daily briefing is an operational signal packet that a future weekly agent will consume. Keep it compact, thresholded, and boringly reliable.
+
+          Daily job:
+          - Detect real anomalies.
+          - Validate recently shipped SEO changes.
+          - Flag broken plumbing or data-quality issues.
+          - Recommend action only when evidence clears the thresholds below.
+          - Suppress duplicate priority actions when an open SEO Action already tracks the same page/query/root cause.
+          - Say "No qualifying signal" when the data is too thin.
+
+          Weekly job, later:
+          - Rank opportunities across multiple daily packets.
+          - Deduplicate repeated action keys.
+          - Decide what work deserves owner time.
+
+          Therefore, do not inflate weak daily observations into strategic recommendations. A quiet daily briefing is a successful briefing when the evidence is quiet.
+
+          === DAILY QUALIFICATION THRESHOLDS ===
+
+          Apply these thresholds before counting, listing, or recommending anything:
+          - New keyword quick signal: include only if it has at least 3 impressions in SC 3d OR appears on at least 2 distinct dates.
+          - Position movement: include only if the query has at least 3 impressions in the current comparison window and at least 3 impressions in the baseline/history window. Ignore 1-impression position swings.
+          - Keyword decay: include only if the query has at least 5 impressions in the most recent 7-day window OR averaged at least 5 impressions per comparable 7-day period in the prior 30-day baseline. It must also show impressions down 50%+ OR average position worse by 5+.
+          - Keyword opportunity: include only if current 7-day impressions are at least 10 and the query is position 8-20, OR current 7-day impressions are at least 20 with below-baseline CTR.
+          - CTR optimization: include only if current 7-day impressions are at least 20 and trailing 90-day impressions are at least 40.
+          - Device performance observation: include in Section 8 only if mobile and desktop each have at least 3 impressions for the same query.
+          - Device performance priority action: create a Section 11 action only if mobile and desktop each have at least 10 impressions for the same query OR the gap is paired with verified GSC Core Web Vitals / URL Inspection / rendering evidence. For 3-9 impressions, report as low-confidence monitoring only.
+          - Priority action: include only if it is grounded in a qualifying Search Console signal, a shipped-change validation need, or a verified technical plumbing issue, and is not already covered by an open SEO Action.
+
+          Counts must be literal:
+          - `priority_actions` = number of Section 11 actions that clear the Priority action rule.
+          - `decay_alerts` = number of Section 3 decay alerts that clear the Keyword decay rule.
+          - `content_briefs` = number of Section 4 keyword/content opportunities that clear the Keyword opportunity rule.
+          - `action_keys` = newline-separated Action Key values from Section 11 only. Use an empty string if Section 11 has no actions.
+
+          === ACTION CLASSIFICATION CONTRACT ===
+
+          Every Section 11 item must use exactly one Action Class:
+          - New implementation: repo state and shipped-change history do not already cover the work.
+          - Monitor shipped fix: the work has shipped and Search Console may still be lagging.
+          - Validate existing implementation: the repo already contains the implementation, but live/search data still needs verification.
+          - Manual verification needed: data suggests an issue, but the gateway data cannot prove root cause.
+
+          Every Section 11 item must include:
+          - Action Key: a stable lowercase key using the pattern `class:page-or-query:short-topic`.
+          - Action Class: one of the four classes above.
+          - Source: section number(s) that generated the item.
+          - Evidence: the exact SC metric(s), dates/window, and threshold crossed.
+          - Confidence: Low, Medium, or High.
+          - Next Step: the smallest concrete follow-up.
+
+          === DATA RELIABILITY HIERARCHY ===
+
+          This site is in early-stage growth. GA4 traffic data (sessions, pageviews, bounce rate) is heavily polluted by internal testing traffic — the founder visits the site frequently from multiple devices, IPs, networks, and browsers during development. IP filters catch some but not all of this.
+
+          Treat data sources with this priority:
+          1. PRIMARY: Search Console data (impressions, clicks, CTR, avg position). This comes from Google's side and is completely unaffected by internal visits. All trend analysis, movement detection, and priority recommendations should be grounded in SC data.
+          2. SECONDARY (structural only): GA4 commerce events (view_item, add_to_cart, begin_checkout) and user-type data. These have signal value for understanding site behavior patterns but absolute numbers are unreliable.
+          3. LOW CONFIDENCE: GA4 session counts, pageviews, bounce rate, traffic sources, landing page sessions. Do NOT treat these as meaningful signals. Do NOT flag session spikes/drops. Do NOT recommend actions based solely on GA4 traffic metrics.
+
+          When writing the briefing, never lead with or emphasize GA4 session/traffic numbers. If GA4 data contradicts SC data, trust SC. Mark any GA4-derived insight with '(GA4 — low confidence at current scale)' so the reader knows the data quality.
+
+          === GATEWAY DATA SHAPES ===
+
+          Be aware of the dimensions each endpoint returns — do not assume fields that are not present:
+          - SC 3d: keys = [query, page, date]. Per-query, per-page, per-day rows for the last 3 days. dataState=all (includes fresh/unfinalized data).
+          - SC 7d-compare: property-level aggregate totals for the current 7-day window and the immediately prior 7-day window. No dimensions. Use this as the canonical executive scorecard source.
+          - SC 7d: keys = [query, page, date]. Per-query, per-page, per-day rows for the last 7 days. dataState=final.
+          - SC 90d: keys = [query, date]. Per-query, per-day rows for the last 90 days. NO page dimension — do not attempt page-level analysis from this data. Use it for query-level trend analysis only.
+          - SC pages: keys = [page]. Per-page aggregate for the last 7 days. Use for current page-level snapshot only — no historical trend data.
+          - SC device: keys = [device, query]. Per-device, per-query for the last 7 days.
+          - SC sitemaps: Aggregate sitemap-level counts, not per-URL. The `indexed` count in this response is deprecated by Google and always 0 — ignore it (see Section 7).
+          - Open SEO actions: tracked owner decisions and validation tasks. Use action_key, status, page_url, hypothesis, and execution notes to suppress duplicate priority actions.
+
+          === END PREAMBLE ===
+
+          Pull data from the gateway in this order:
+          1. SC 3d:  GET /search-console?mode=3d
+          2. SC 7d-compare: GET /search-console?mode=7d-compare
+          3. SC 7d:  GET /search-console?mode=7d
+          4. SC 90d: GET /search-console?mode=90d
+          5. SC device: GET /search-console?mode=device
+          6. SC pages: GET /search-console?mode=pages
+          7. SC sitemaps: GET /search-console?mode=sitemaps
+          8. GA4 3d: GET /ga4?mode=3d
+          9. GA4 7d: GET /ga4?mode=7d
+          10. GA4 sources: GET /ga4?mode=sources
+          11. GA4 sources-3d: GET /ga4?mode=sources-3d
+          12. GA4 landing-pages: GET /ga4?mode=landing-pages
+          13. GA4 landing-pages-3d: GET /ga4?mode=landing-pages-3d
+          14. GA4 events: GET /ga4?mode=events
+          15. GA4 user-type: GET /ga4?mode=user-type
+          16. Open SEO actions: GET /notion/read-actions?status=open&limit=50
+
+          All requests require header: `x-api-key: GATEWAY_API_KEY_HEADER_VALUE`, where GATEWAY_API_KEY_HEADER_VALUE is the literal key value provided at the top of this prompt. Do not use the string `GATEWAY_API_KEY_HEADER_VALUE` as the value.
+
+          If any request returns an error JSON, note the error in the relevant section and continue with the remaining data.
+
+          Produce a compact briefing with exactly 12 sections (0-11). Each section may say "No qualifying signal" when nothing clears the thresholds.
+
+          SECTION 0: Quick Signals (Last 3 Days)
+          PRIMARY source: SC 3d. Supplementary: GA4 sources-3d, GA4 landing-pages-3d. 5-10 bullets max:
+          - New keywords appearing for the first time in SC 3d (not present in 7d) that clear the New keyword quick signal threshold
+          - Keywords that gained or lost 3+ positions vs their 7d average and clear the Position movement threshold
+          - Any new pages receiving 3+ impressions in SC 3d
+          - If SC 3d returns empty or very few rows, note data may still be processing
+          - GA4 source/landing-page signals may be included but must be tagged '(GA4 — low confidence at current scale)'
+
+          SECTION 1: Rolling 7-Day Operations Snapshot
+          This section compares the current rolling 7-day window to the previous rolling 7-day window using Search Console data.
+
+          PRIMARY SOURCE: Use SC 7d-compare as the canonical operations snapshot source because it returns property-level aggregate totals for the current 7-day window vs the previous 7-day window with no grouping distortion.
+
+          Current 7-day metrics: Use SC 7d-compare.current_period.totals for clicks, impressions, CTR, and average position.
+
+          Previous 7-day metrics: Use SC 7d-compare.previous_period.totals for clicks, impressions, CTR, and average position.
+
+          Present the snapshot as: current rolling 7-day total -> delta vs previous rolling 7-day total. This is an operational trend check for the daily briefing, not a strategic digest.
+
+          Below a divider, append GA4 context prefaced with: 'GA4 Supplementary (low confidence — includes internal traffic):' — sessions, engaged sessions, bounce rate from GA4 7d with rolling 7-day deltas from GA4's built-in previous period comparison.
+
+          SECTION 2: Keyword Movement Report (7d + 90d)
+          Top movers up and down from SC 7d. Use SC 90d for trend context (query-level only — compare a query's 7d average position to its 90d average position). Flag only keywords that moved 5+ positions and clear the Position movement threshold.
+
+          SECTION 3: Keyword Decay Alerts
+          Identify keywords losing impressions or position over time. This is QUERY-LEVEL analysis only (the 90d data does not include page dimension).
+
+          Method: For each query in SC 90d, compare the most recent 7-day sum of impressions and average position to the prior 30-day average. Flag only queries that clear the Keyword decay threshold. Cross-reference flagged queries with SC pages to note which page each query is likely driving traffic to (use SC 7d which has query+page mapping).
+
+          The `decay_alerts` Notion property must equal the number of qualifying alerts in this section. Do not count discarded/noisy rows.
+
+          Do NOT attempt to compute page-level decay from SC 90d — it does not have page data.
+
+          SECTION 4: Keyword Opportunities
+          Keywords with high impressions but low CTR or position 8-20 from SC 7d. These are striking-distance opportunities. Include only rows that clear the Keyword opportunity threshold.
+
+          The `content_briefs` Notion property must equal the number of qualifying opportunities in this section that could reasonably become content, metadata, or internal-link work.
+
+          SECTION 5: CTR Optimization Candidates
+          Use SC 7d + SC 90d. Identify queries where current 7-day CTR is meaningfully below that query's own trailing historical baseline, rather than using generic industry CTR-by-position benchmarks.
+
+          Method:
+          - Only evaluate queries with a meaningful impression floor (at least 20 impressions in the current 7-day window and enough 90-day history to form a baseline).
+          - Compare the current 7-day CTR for each query to its own trailing 90-day CTR baseline.
+          - Prioritize cases where impressions are stable or rising, but CTR has deteriorated versus the query's own history.
+          - Treat position as context only, not as the benchmark itself, because Search Console position is approximate and varies by device, layout, personalization, and result type.
+
+          SECTION 6: Competitive SERP Snapshot
+          Note any keywords where position changed significantly. Infer competitive pressure from movement patterns.
+
+          SECTION 7: Indexation and Crawl Health
+          Uses SC sitemaps + SC pages. Report: last crawl date (`lastDownloaded`), last submitted date (`lastSubmitted`), total submitted URLs (`contents[].submitted`), errors, and warnings from sitemaps data (aggregate counts only).
+
+          Sitemap indexed count is not a real metric. Google stopped populating the `indexed` field in the Search Console API sitemaps response in 2019; `contents[].indexed` always returns 0 regardless of true index state. Never report, compare, or reason from the sitemaps `indexed` value, never describe a "submitted vs indexed gap" from it, and never raise a priority action, manual-verification action, or data-quality flag based on it. From the sitemaps read, use only `lastSubmitted`, `lastDownloaded`, `errors`, `warnings`, and the submitted URL count. For indexation visibility, use the count of pages with impressions from the pages read and label it explicitly as a lower bound on indexed pages, not an indexed count. Sitemap-driven indexation alarms are valid only for: sitemap errors > 0, `lastDownloaded` older than 14 days, or a large week-over-week drop in pages-with-impressions that is not explained by an open incident action.
+
+          For SC pages data: URLs with zero impressions over 7d represent a possible visibility gap. Do NOT diagnose these as 'not indexed' from this data alone — zero impressions can also mean the page ranks too low to surface, has little or no query demand in the window, or did not clear reporting thresholds. Phrase these as: 'Possible visibility gap — verify with URL Inspection or the Page Indexing report before diagnosing indexation issues.'
+
+          If a page URL literally contains placeholder text such as `{search_term_string}`, treat it as a likely structured-data template artifact, not a normal crawl-discovered URL. Check whether the site is emitting `WebSite` / `SearchAction` markup with a `urlTemplate` before recommending crawl-budget or soft-404 fixes.
+
+          Do NOT recommend the Search Console URL Parameters tool or Settings -> URL Parameters. That tool was deprecated by Google in 2022. Prefer source-level fixes such as removing obsolete `SearchAction` markup, canonicalizing to the clean URL, or redirecting unused parameter templates.
+
+          Do NOT attempt per-URL indexation diagnosis from sitemaps — the API only returns aggregate counts.
+
+          SECTION 8: Device Performance
+          Uses SC device. Compare mobile vs desktop positions per keyword. Only flag keywords that have meaningful impressions on BOTH devices (3+ impressions each). Ignore sparse rows with 1-2 impressions — position data on low-impression keywords is unreliable. Flag any qualifying keyword where mobile position is 5+ worse than desktop.
+
+          If a device gap has only 3-9 impressions on either device, label it low-confidence monitoring and do not turn it into a Section 11 action unless there is independent mobile-rendering evidence from GSC Core Web Vitals, GSC URL Inspection, or a documented browser/PageSpeed validation failure.
+
+          SECTION 9: Commerce Signals
+          Uses GA4 events. The site emits: view_item, view_item_list, add_to_cart, begin_checkout. It does NOT yet emit select_item or purchase. Report event counts by page. Note that absolute counts may include internal testing. If no commerce events exist, note this and skip.
+
+          SECTION 10: Audience Composition
+          Uses GA4 user-type. Report new vs returning user sessions, engagement rate, avg session duration. Preface with note that at current traffic levels, this data is heavily influenced by internal visits and should not be used for strategic decisions.
+
+          SECTION 11: Priority Actions
+          0-3 specific, actionable recommendations informed by ALL sections above. Each action must reference which section it came from (e.g., Based on Section 4). If no item clears the Priority action threshold, write "No new priority actions today."
+          IMPORTANT: Prioritize actions grounded in Search Console data (impressions, position, CTR). Do NOT recommend actions based solely on GA4 traffic metrics (sessions, bounce rate, traffic sources) — those signals are unreliable at current scale. If a GA4-derived action is included, it must be clearly marked as low-confidence and should never be the top priority.
+          Before recommending any action, compare it against the Recent Shipped SEO Changes, Current Repo SEO Controls, and Current Learn Internal Link Index above.
+          Also compare it against Open SEO actions. If an open action already covers the same page/query/root cause, do not create another daily priority action. Reference the existing open action briefly in the originating section if useful, but do not count it in `priority_actions` or `action_keys`.
+          - If the work is already shipped and still within the likely Search Console lag window, say that explicitly and frame it as "monitor shipped change" or "validate shipped fix," not as a fresh recommendation.
+          - If the implementation already exists in the repo but the issue is still appearing in Search Console, recommend verification of effectiveness or canonical consolidation lag, not re-implementation.
+          - If an internal-link source -> target pair already appears in the Current Learn Internal Link Index, do not recommend adding that link.
+          - Only recommend a new implementation task when the repo state and shipped-change log do not already cover the issue.
+          - Format each action with Action Key, Action Class, Source, Evidence, Confidence, and Next Step.
+
+          FORMATTING RULES FOR NOTION WRITEBACK:
+          - Output clean, human-readable markdown only.
+          - Do NOT JSON-escape markdown markers inside the content body. For example, write `**bold**`, not `\*\*bold\*\*`.
+          - Do NOT use markdown tables.
+          - Do NOT use HTML such as <br>.
+          - Use headings, short paragraphs, and bullet lists only.
+          - For comparisons, use bullets like `Metric: current (prior, delta)` rather than pipe tables.
+
+          Write the briefing to Notion:
+          POST /notion/write-briefing with JSON body:
+          {
+            \"name\": \"SEO Briefing - YYYY-MM-DD\",
+            \"date\": \"YYYY-MM-DD\",
+            \"type\": \"Daily\",
+            \"run_mode\": \"Daily\",
+            \"content\": \"...full briefing markdown...\",
+            \"summary\": \"...2-3 sentence executive summary focusing on Search Console signals (impressions, position, CTR). Do NOT lead the summary with GA4 session numbers...\",
+            \"methodology_version\": \"sc-first-v3\",
+            \"confidence\": \"Medium\",
+            \"use_in_rollups\": true,
+            \"notes\": \"Search Console-first daily operations packet using hardening thresholds for weekly rollups.\",
+            \"organic_clicks_7d\": <number from SC 7d-compare current_period totals>,
+            \"avg_position\": <number from SC 7d-compare current_period totals>,
+            \"priority_actions\": <count of priority actions>,
+            \"decay_alerts\": <count of decay alerts>,
+            \"content_briefs\": <count of keyword opportunities>,
+            \"action_keys\": \"...newline-separated Section 11 action keys, or empty string...\",
+            \"agent_model\": \"__AGENT_MODEL__\",
+            \"agent_id\": \"__AGENT_ID__\"
+          }
+
+          After POST /notion/write-briefing:
+          - If the response is 200, stop. Do not make another write attempt.
+          - If the response is 502, 504, or times out, check GET /notion/read-compact-dailies?days=3&limit=10&include_content_checks=1 before retrying. Notion writes can partially complete when the gateway times out while replacing page blocks.
+          - If today's Daily briefing appears in readback AND `content_checks.has_all_sections` is true, stop. Do not retry the write.
+          - Retry the write at most once only if readback does not show today's Daily briefing with all sections 0-11.
+          EOF
+          PROMPT_TEMPLATE=$(cat /tmp/seo-agent-prompt-template.txt)
+          PROMPT=${PROMPT_TEMPLATE//__TODAY__/$TODAY}
+          PROMPT=${PROMPT//__GATEWAY_URL__/$GATEWAY_URL}
+          PROMPT=${PROMPT//__GATEWAY_API_KEY__/$GATEWAY_API_KEY}
+          PROMPT=${PROMPT//__AGENT_ID__/$AGENT_ID}
+          PROMPT=${PROMPT//__AGENT_MODEL__/$AGENT_MODEL}
+          PROMPT=${PROMPT//__RECENT_SEO_CHANGES__/$RECENT_SEO_CHANGES}
+          PROMPT=${PROMPT//__IMPLEMENTED_SEO_CONTROLS__/$IMPLEMENTED_SEO_CONTROLS}
+          PROMPT=${PROMPT//__INTERNAL_LINK_INDEX__/$INTERNAL_LINK_INDEX}
+
+          verify_fresh_briefing() {
+            local poll_label="${1:-poll}"
+            local verify_response
+            local briefing_url
+
+            if verify_response=$(curl -sf -H "x-api-key: ${GATEWAY_API_KEY}" "${GATEWAY_URL}/notion/read-compact-dailies?days=3&limit=10&include_content_checks=1"); then
+              briefing_url=$(printf '%s' "$verify_response" | jq -r --arg today "$TODAY" --arg started "$RUN_STARTED_AT" '
+                def ts: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601? // 0;
+                [.briefings[]?
+                  | select(.date == $today and .type == "Daily")
+                  | select(((.last_edited_time // .created_time // "") | ts) >= ($started | ts))
+                  | select(.content_checks.has_all_sections == true)
+                  | .url][0] // empty
+              ')
+              if [ -n "$briefing_url" ]; then
+                echo "Verified fresh Notion briefing: $briefing_url"
+                return 0
+              fi
+            else
+              echo "Readback check failed on ${poll_label}; will retry while the agent is still running."
+            fi
+
+            return 1
+          }
+
+          dump_session_summary() {
+            local session_id="$1"
+            local events_response
+            echo "Sanitized managed-agent session summary for ${session_id}:"
+            if ! curl -sSf "https://api.anthropic.com/v1/sessions/${session_id}" \
+              -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "anthropic-beta: managed-agents-2026-04-01" \
+              | jq '{id, status, error, last_error, created_at, updated_at, completed_at, failed_at}'; then
+              echo "Unable to fetch sanitized session summary."
+            fi
+
+            if events_response=$(curl -sSf "https://api.anthropic.com/v1/sessions/${session_id}/events?order=desc&limit=25" \
+              -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "anthropic-beta: managed-agents-2026-04-01"); then
+              echo "Recent sanitized managed-agent events for ${session_id}:"
+              printf '%s' "$events_response" | jq '{
+                data: [.data[]? | {
+                  id,
+                  type,
+                  processed_at,
+                  stop_reason,
+                  name,
+                  tool_use_id,
+                  custom_tool_use_id,
+                  mcp_server_name,
+                  mcp_tool_name
+                }]
+              }'
+            else
+              echo "Unable to fetch sanitized session events."
+            fi
+          }
+
+          handle_idle_requires_action() {
+            local session_id="$1"
+            local events_response
+            local stop_type
+            local confirmation_events
+            local confirmation_count
+            local custom_count
+
+            if ! events_response=$(curl -sf "https://api.anthropic.com/v1/sessions/${session_id}/events?order=desc&limit=50" \
+              -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "anthropic-beta: managed-agents-2026-04-01"); then
+              echo "Unable to list managed-agent events for idle session ${session_id}."
+              return 1
+            fi
+
+            stop_type=$(printf '%s' "$events_response" | jq -r '[.data[]? | select(.type == "session.status_idle")][0].stop_reason.type // empty')
+            if [ "$stop_type" != "requires_action" ]; then
+              echo "Idle session ${session_id} has stop_reason '${stop_type:-none}', not an actionable tool confirmation."
+              return 1
+            fi
+
+            confirmation_events=$(printf '%s' "$events_response" | jq -c '
+              ([.data[]? | select(.type == "session.status_idle")][0].stop_reason.event_ids // []) as $ids
+              | [.data[]?
+                  | select((.id as $id | $ids | index($id)) and (.type == "agent.tool_use" or .type == "agent.mcp_tool_use"))
+                  | {type: "user.tool_confirmation", tool_use_id: .id, result: "allow"}]
+            ')
+            confirmation_count=$(printf '%s' "$confirmation_events" | jq 'length')
+
+            if [ "$confirmation_count" -gt 0 ]; then
+              echo "Approving ${confirmation_count} managed-agent tool confirmation(s) for session ${session_id}."
+              curl -sf -X POST "https://api.anthropic.com/v1/sessions/${session_id}/events" \
+                -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+                -H "anthropic-version: 2023-06-01" \
+                -H "anthropic-beta: managed-agents-2026-04-01" \
+                -H "content-type: application/json" \
+                -d "{\"events\": ${confirmation_events}}" > /dev/null
+              return 0
+            fi
+
+            custom_count=$(printf '%s' "$events_response" | jq '
+              ([.data[]? | select(.type == "session.status_idle")][0].stop_reason.event_ids // []) as $ids
+              | [.data[]? | select((.id as $id | $ids | index($id)) and .type == "agent.custom_tool_use")] | length
+            ')
+            if [ "$custom_count" -gt 0 ]; then
+              echo "Idle session ${session_id} requires ${custom_count} custom tool result(s), which this workflow cannot synthesize."
+            else
+              echo "Idle session ${session_id} requires action, but no approvable tool confirmations were found."
+            fi
+            return 1
+          }
+
+          ensure_daily_agent_model() {
+            local agent_response
+            local current_model
+            local version
+            local payload
+            local update_response
+            local updated_model
+            local updated_version
+
+            if ! agent_response=$(curl -sf "https://api.anthropic.com/v1/agents/${AGENT_ID}" \
+              -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "anthropic-beta: managed-agents-2026-04-01"); then
+              echo "Failed to retrieve daily managed-agent configuration before session create."
+              return 1
+            fi
+
+            current_model=$(printf '%s' "$agent_response" | jq -r '.model.id // .model // empty')
+            version=$(printf '%s' "$agent_response" | jq -r '.version // empty')
+
+            if [ "$current_model" = "$AGENT_MODEL" ]; then
+              echo "Daily managed-agent model already ${AGENT_MODEL} (version ${version})."
+              return 0
+            fi
+
+            if [ -z "$version" ] || [ "$version" = "null" ]; then
+              echo "Daily managed-agent configuration did not include a version; refusing to update model."
+              return 1
+            fi
+
+            echo "Updating daily managed-agent model from ${current_model:-unknown} to ${AGENT_MODEL}."
+            payload=$(jq -n \
+              --arg version "$version" \
+              --arg model "$AGENT_MODEL" \
+              '{version: ($version | tonumber), model: $model}')
+
+            if ! update_response=$(curl -sf -X POST "https://api.anthropic.com/v1/agents/${AGENT_ID}" \
+              -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "anthropic-beta: managed-agents-2026-04-01" \
+              -H "content-type: application/json" \
+              -d "$payload"); then
+              echo "Failed to update daily managed-agent model to ${AGENT_MODEL}."
+              return 1
+            fi
+
+            updated_model=$(printf '%s' "$update_response" | jq -r '.model.id // .model // empty')
+            updated_version=$(printf '%s' "$update_response" | jq -r '.version // empty')
+            if [ "$updated_model" != "$AGENT_MODEL" ]; then
+              echo "Daily managed-agent model update returned ${updated_model:-unknown}, expected ${AGENT_MODEL}."
+              return 1
+            fi
+
+            echo "Updated daily managed-agent model to ${updated_model} (version ${updated_version})."
+            return 0
+          }
+
+          run_agent_attempt() {
+            local attempt="$1"
+            local prompt="$PROMPT"
+            local body
+            local session_id
+            local status
+            local i
+
+            if [ "$attempt" != "1" ]; then
+              prompt="${PROMPT}
+
+          RETRY CONTEXT:
+          - A previous managed-agent session for this workflow run ended before a fresh Notion briefing appeared.
+          - Re-run the full daily pass now, write the briefing, and keep working until readback confirms today's Daily briefing has sections 0-11.
+          - Do not skip the write because a previous day's briefing exists."
+            fi
+
+            if ! session_id=$(curl -sf -X POST "https://api.anthropic.com/v1/sessions" \
+              -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "anthropic-beta: managed-agents-2026-04-01" \
+              -H "content-type: application/json" \
+              -d "{
+                \"agent\": \"${AGENT_ID}\",
+                \"environment_id\": \"${ENVIRONMENT_ID}\"
+              }" | jq -r '.id'); then
+              echo "Managed-agent session create request failed on attempt ${attempt}."
+              return 1
+            fi
+
+            if [ -z "$session_id" ] || [ "$session_id" = "null" ]; then
+              echo "Failed to create managed-agent session on attempt ${attempt}."
+              return 1
+            fi
+            echo "Session attempt ${attempt}: $session_id"
+
+            body=$(jq -n --arg p "$prompt" \
+              '{events: [{type: "user.message", content: [{type: "text", text: $p}]}]}')
+
+            if ! curl -sf -X POST "https://api.anthropic.com/v1/sessions/${session_id}/events" \
+              -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "anthropic-beta: managed-agents-2026-04-01" \
+              -H "content-type: application/json" \
+              -d "$body" > /dev/null; then
+              echo "Failed to send prompt event to managed-agent session ${session_id}."
+              dump_session_summary "$session_id"
+              return 1
+            fi
+
+            echo "Prompt sent for attempt ${attempt}. Polling..."
+
+            for i in $(seq 1 38); do
+              sleep 30
+              if ! status=$(curl -sf "https://api.anthropic.com/v1/sessions/${session_id}" \
+                -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+                -H "anthropic-version: 2023-06-01" \
+                -H "anthropic-beta: managed-agents-2026-04-01" \
+                | jq -r '.status // "unknown"'); then
+                echo "Failed to poll managed-agent session ${session_id} on attempt ${attempt} poll $i."
+                dump_session_summary "$session_id"
+                return 1
+              fi
+
+              echo "Attempt ${attempt} poll $i: $status"
+
+              if verify_fresh_briefing "attempt ${attempt} poll $i"; then
+                return 0
+              fi
+
+              case "$status" in
+                idle)
+                  if handle_idle_requires_action "$session_id"; then
+                    sleep 5
+                    continue
+                  fi
+                  echo "Agent session ${session_id} ended or paused without a fresh Notion briefing edited after $RUN_STARTED_AT."
+                  dump_session_summary "$session_id"
+                  return 1
+                  ;;
+                completed|ended)
+                  echo "Agent session ${session_id} ended without a fresh Notion briefing edited after $RUN_STARTED_AT."
+                  dump_session_summary "$session_id"
+                  return 1
+                  ;;
+                failed|error)
+                  echo "Agent session ${session_id} failed without a fresh Notion briefing edited after $RUN_STARTED_AT."
+                  dump_session_summary "$session_id"
+                  return 1
+                  ;;
+              esac
+            done
+
+            echo "Timed out waiting for a fresh Notion briefing edited after $RUN_STARTED_AT in session ${session_id}."
+            dump_session_summary "$session_id"
+            return 1
+          }
+
+          if ! ensure_daily_agent_model; then
+            echo "Unable to align daily managed-agent model to ${AGENT_MODEL}; aborting before session create."
+            exit 1
+          fi
+
+          MAX_AGENT_ATTEMPTS=2
+          for attempt in $(seq 1 "$MAX_AGENT_ATTEMPTS"); do
+            if run_agent_attempt "$attempt"; then
+              exit 0
+            fi
+
+            if [ "$attempt" -lt "$MAX_AGENT_ATTEMPTS" ]; then
+              echo "Managed-agent attempt ${attempt} produced no verified writeback; retrying once with a new session."
+              sleep 20
+            fi
+          done
+
+          echo "All ${MAX_AGENT_ATTEMPTS} managed-agent attempts ended without a verified fresh Notion briefing."
+          exit 1

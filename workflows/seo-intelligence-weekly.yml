@@ -1,0 +1,467 @@
+name: Weekly SEO Strategy Agent
+
+on:
+  schedule:
+    # Avoid minute 0 because GitHub can delay or drop scheduled jobs during top-of-hour load.
+    - cron: '17 7 * * 1'
+      timezone: "America/New_York"
+  workflow_dispatch:
+    inputs:
+      run_mode:
+        description: Weekly run mode
+        type: choice
+        options:
+          - Weekly
+          - Expanded Monthly
+        default: Weekly
+      write_actions:
+        description: Write proposed priority actions to the SEO Actions database
+        type: boolean
+        default: true
+
+jobs:
+  run-weekly-seo-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Run weekly SEO strategy agent
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AGENT_ID: ${{ secrets.SEO_WEEKLY_AGENT_ID }}
+          # Source of truth: the pre-session guard updates the saved weekly managed agent to this model when it drifts.
+          AGENT_MODEL: claude-opus-5-5
+          ENVIRONMENT_ID: env_REDACTED
+          GATEWAY_URL: https://REGION-YOUR_GCP_PROJECT.cloudfunctions.net/seo-data-gateway
+          GATEWAY_API_KEY: ${{ secrets.SEO_GATEWAY_API_KEY }}
+          RUN_MODE: ${{ github.event.inputs.run_mode || 'Weekly' }}
+          WRITE_ACTIONS: ${{ github.event.inputs.write_actions == 'false' && 'false' || 'true' }}
+        run: |
+          set -euo pipefail
+
+          TODAY=$(TZ='America/New_York' date +%Y-%m-%d)
+          RUN_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          RUN_MODE="${RUN_MODE:-Weekly}"
+          WRITE_ACTIONS="${WRITE_ACTIONS:-true}"
+
+          if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+            echo "Missing ANTHROPIC_API_KEY secret."
+            exit 1
+          fi
+
+          if [ -z "${AGENT_ID:-}" ]; then
+            echo "Missing SEO_WEEKLY_AGENT_ID secret. Create the separate weekly managed agent, then store its ID in this secret."
+            exit 1
+          fi
+
+          if [ -z "${GATEWAY_API_KEY:-}" ]; then
+            echo "Missing SEO_GATEWAY_API_KEY secret."
+            exit 1
+          fi
+
+          echo "Running weekly SEO strategy pass for $TODAY ($RUN_MODE, write_actions=$WRITE_ACTIONS)"
+
+          RECENT_SEO_CHANGES=$(ruby <<'RUBY'
+          text = File.read("PROJECT_STATUS.md")
+          section = text.split(/^## Recent Changes\s*$/).last.to_s
+          entries = section.split(/^- (?=\d{4}-\d{2}-\d{2} \()/).drop(1).map { |entry| "- #{entry}".strip }
+          keywords = /
+            \bseo\b|
+            canonical|
+            searchaction|
+            structured\ data|
+            variant\ url|
+            variant=|
+            country=us|
+            currency=usd|
+            parameterized|
+            indexation|
+            indexing|
+            sitemap|
+            rubric|
+            analytics|
+            ga4|
+            google\ search\ console|
+            content\ refresh|
+            internal\ link
+          /ix
+          selected = entries.select do |entry|
+            signal_text = entry.lines.take_while { |line| !line.start_with?("  - key files touched:") }.join
+            signal_text.match?(keywords)
+          end.first(12)
+          puts(selected.empty? ? "- No recent SEO-focused shipped changes found in PROJECT_STATUS.md." : selected.join("\n\n"))
+          RUBY
+          )
+
+          if grep -q 'search_term_string' app/page.tsx; then
+            HOMEPAGE_SEARCHACTION_STATUS='- Homepage still contains `search_term_string` SearchAction markup in `app/page.tsx`.'
+          else
+            HOMEPAGE_SEARCHACTION_STATUS='- Homepage does not contain `search_term_string` SearchAction markup in `app/page.tsx`.'
+          fi
+
+          if grep -Fq 'canonical: `/products/${handle}`' 'app/products/[handle]/page.tsx'; then
+            PRODUCT_CANONICAL_STATUS='- Product detail pages emit `alternates.canonical` to `/products/{handle}` in `app/products/[handle]/page.tsx`.'
+          else
+            PRODUCT_CANONICAL_STATUS='- Product detail page canonical rule not found in `app/products/[handle]/page.tsx`.'
+          fi
+
+          LEARN_CANONICAL_COUNT=$(find app/learn -mindepth 2 -maxdepth 2 -name page.tsx -exec grep -lF 'canonical: `/learn/${currentSlug}`' {} + 2>/dev/null | wc -l | tr -d ' ')
+          LEARN_CANONICAL_STATUS="- Learn article routes with explicit canonical metadata found: ${LEARN_CANONICAL_COUNT}."
+
+          IMPLEMENTED_SEO_CONTROLS=$(printf '%s\n%s\n%s' \
+            "$HOMEPAGE_SEARCHACTION_STATUS" \
+            "$PRODUCT_CANONICAL_STATUS" \
+            "$LEARN_CANONICAL_STATUS")
+
+          INTERNAL_LINK_INDEX=$(ruby <<'RUBY'
+          links = []
+          Dir.glob("app/learn/**/page.tsx").sort.each do |path|
+            route = path.sub(%r{\Aapp}, "").sub(%r{/page\.tsx\z}, "")
+            source = route.empty? ? "/" : route
+            content = File.read(path)
+            content.scan(/href=(?:\{)?["']([^"']+)["'](?:\})?/) do |match|
+              target = match.first
+              next unless target.start_with?("/learn/")
+              links << [source, target.split("#").first]
+            end
+          end
+          links = links.uniq.sort
+          if links.empty?
+            puts "- No hard-coded /learn/ internal links found in article pages."
+          else
+            links.first(160).each do |source, target|
+              puts "- #{source} -> #{target}"
+            end
+            if links.length > 160
+              puts "- ... #{links.length - 160} additional /learn/ internal links omitted from prompt context."
+            end
+          end
+          RUBY
+          )
+
+          KEYWORD_OWNERSHIP_MAP=$(cat docs/seo/keyword-ownership-map.md)
+          OPERATING_PRINCIPLES=$(cat .seo-agent/operating-principles.md)
+          PRINCIPLES_VERSION=$(sed -n 's/.*principles-version:[[:space:]]*\([0-9][0-9-]*\).*/\1/p' .seo-agent/operating-principles.md | head -n 1)
+          PRINCIPLES_VERSION="${PRINCIPLES_VERSION:-unknown}"
+          export TODAY RUN_MODE WRITE_ACTIONS RECENT_SEO_CHANGES IMPLEMENTED_SEO_CONTROLS INTERNAL_LINK_INDEX KEYWORD_OWNERSHIP_MAP OPERATING_PRINCIPLES PRINCIPLES_VERSION
+
+          python3 <<'PY' > /tmp/seo-weekly-prompt.txt
+          import os
+          from pathlib import Path
+
+          template = Path(".github/prompts/seo-weekly-agent.md").read_text()
+          replacements = {
+              "__TODAY__": os.environ["TODAY"],
+              "__RUN_MODE__": os.environ["RUN_MODE"],
+              "__WRITE_ACTIONS__": os.environ["WRITE_ACTIONS"],
+              "__GATEWAY_URL__": os.environ["GATEWAY_URL"],
+              "__GATEWAY_API_KEY__": os.environ["GATEWAY_API_KEY"],
+              "__AGENT_ID__": os.environ["AGENT_ID"],
+              "__AGENT_MODEL__": os.environ["AGENT_MODEL"],
+              "__RECENT_SEO_CHANGES__": os.environ["RECENT_SEO_CHANGES"],
+              "__IMPLEMENTED_SEO_CONTROLS__": os.environ["IMPLEMENTED_SEO_CONTROLS"],
+              "__INTERNAL_LINK_INDEX__": os.environ["INTERNAL_LINK_INDEX"],
+              "__KEYWORD_OWNERSHIP_MAP__": os.environ["KEYWORD_OWNERSHIP_MAP"],
+              "__OPERATING_PRINCIPLES__": os.environ["OPERATING_PRINCIPLES"],
+              "__PRINCIPLES_VERSION__": os.environ["PRINCIPLES_VERSION"],
+          }
+          for key, value in replacements.items():
+              template = template.replace(key, value)
+          print(template)
+          PY
+
+          PROMPT=$(cat /tmp/seo-weekly-prompt.txt)
+
+          verify_fresh_weekly_briefing() {
+            local poll_label="${1:-poll}"
+            local verify_response
+            local briefing_url
+
+            if verify_response=$(curl -sf -H "x-api-key: ${GATEWAY_API_KEY}" "${GATEWAY_URL}/notion/read-previous-weekly?run_mode=any"); then
+              briefing_url=$(printf '%s' "$verify_response" | jq -r --arg today "$TODAY" --arg started "$RUN_STARTED_AT" '
+                def ts: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601? // 0;
+                if .briefing
+                  and .briefing.date == $today
+                  and .briefing.type == "Weekly"
+                  and (((.briefing.last_edited_time // .briefing.created_time // "") | ts) >= ($started | ts))
+                then .briefing.url
+                else empty
+                end
+              ')
+              if [ -n "$briefing_url" ]; then
+                echo "Verified fresh weekly Notion briefing: $briefing_url"
+                return 0
+              fi
+            else
+              echo "Weekly readback check failed on ${poll_label}; will retry while the agent is still running."
+            fi
+
+            return 1
+          }
+
+          dump_session_summary() {
+            local session_id="$1"
+            local events_response
+            echo "Sanitized managed-agent session summary for ${session_id}:"
+            if ! curl -sSf "https://api.anthropic.com/v1/sessions/${session_id}" \
+              -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "anthropic-beta: managed-agents-2026-04-01" \
+              | jq '{id, status, error, last_error, created_at, updated_at, completed_at, failed_at}'; then
+              echo "Unable to fetch sanitized session summary."
+            fi
+
+            if events_response=$(curl -sSf "https://api.anthropic.com/v1/sessions/${session_id}/events?order=desc&limit=25" \
+              -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "anthropic-beta: managed-agents-2026-04-01"); then
+              echo "Recent sanitized managed-agent events for ${session_id}:"
+              printf '%s' "$events_response" | jq '{
+                data: [.data[]? | {
+                  id,
+                  type,
+                  processed_at,
+                  stop_reason,
+                  name,
+                  tool_use_id,
+                  custom_tool_use_id,
+                  mcp_server_name,
+                  mcp_tool_name
+                }]
+              }'
+            else
+              echo "Unable to fetch sanitized session events."
+            fi
+          }
+
+          handle_idle_requires_action() {
+            local session_id="$1"
+            local events_response
+            local stop_type
+            local confirmation_events
+            local confirmation_count
+            local custom_count
+
+            if ! events_response=$(curl -sf "https://api.anthropic.com/v1/sessions/${session_id}/events?order=desc&limit=50" \
+              -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "anthropic-beta: managed-agents-2026-04-01"); then
+              echo "Unable to list managed-agent events for idle session ${session_id}."
+              return 1
+            fi
+
+            stop_type=$(printf '%s' "$events_response" | jq -r '[.data[]? | select(.type == "session.status_idle")][0].stop_reason.type // empty')
+            if [ "$stop_type" != "requires_action" ]; then
+              echo "Idle session ${session_id} has stop_reason '${stop_type:-none}', not an actionable tool confirmation."
+              return 1
+            fi
+
+            confirmation_events=$(printf '%s' "$events_response" | jq -c '
+              ([.data[]? | select(.type == "session.status_idle")][0].stop_reason.event_ids // []) as $ids
+              | [.data[]?
+                  | select((.id as $id | $ids | index($id)) and (.type == "agent.tool_use" or .type == "agent.mcp_tool_use"))
+                  | {type: "user.tool_confirmation", tool_use_id: .id, result: "allow"}]
+            ')
+            confirmation_count=$(printf '%s' "$confirmation_events" | jq 'length')
+
+            if [ "$confirmation_count" -gt 0 ]; then
+              echo "Approving ${confirmation_count} managed-agent tool confirmation(s) for session ${session_id}."
+              curl -sf -X POST "https://api.anthropic.com/v1/sessions/${session_id}/events" \
+                -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+                -H "anthropic-version: 2023-06-01" \
+                -H "anthropic-beta: managed-agents-2026-04-01" \
+                -H "content-type: application/json" \
+                -d "{\"events\": ${confirmation_events}}" > /dev/null
+              return 0
+            fi
+
+            custom_count=$(printf '%s' "$events_response" | jq '
+              ([.data[]? | select(.type == "session.status_idle")][0].stop_reason.event_ids // []) as $ids
+              | [.data[]? | select((.id as $id | $ids | index($id)) and .type == "agent.custom_tool_use")] | length
+            ')
+            if [ "$custom_count" -gt 0 ]; then
+              echo "Idle session ${session_id} requires ${custom_count} custom tool result(s), which this workflow cannot synthesize."
+            else
+              echo "Idle session ${session_id} requires action, but no approvable tool confirmations were found."
+            fi
+            return 1
+          }
+
+          ensure_weekly_agent_model() {
+            local agent_response
+            local current_model
+            local version
+            local payload
+            local update_response
+            local updated_model
+            local updated_version
+
+            if ! agent_response=$(curl -sf "https://api.anthropic.com/v1/agents/${AGENT_ID}" \
+              -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "anthropic-beta: managed-agents-2026-04-01"); then
+              echo "Failed to retrieve weekly managed-agent configuration before session create."
+              return 1
+            fi
+
+            current_model=$(printf '%s' "$agent_response" | jq -r '.model.id // .model // empty')
+            version=$(printf '%s' "$agent_response" | jq -r '.version // empty')
+
+            if [ "$current_model" = "$AGENT_MODEL" ]; then
+              echo "Weekly managed-agent model already ${AGENT_MODEL} (version ${version})."
+              return 0
+            fi
+
+            if [ -z "$version" ] || [ "$version" = "null" ]; then
+              echo "Weekly managed-agent configuration did not include a version; refusing to update model."
+              return 1
+            fi
+
+            echo "Updating weekly managed-agent model from ${current_model:-unknown} to ${AGENT_MODEL}."
+            payload=$(jq -n \
+              --arg version "$version" \
+              --arg model "$AGENT_MODEL" \
+              '{version: ($version | tonumber), model: $model}')
+
+            if ! update_response=$(curl -sf -X POST "https://api.anthropic.com/v1/agents/${AGENT_ID}" \
+              -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "anthropic-beta: managed-agents-2026-04-01" \
+              -H "content-type: application/json" \
+              -d "$payload"); then
+              echo "Failed to update weekly managed-agent model to ${AGENT_MODEL}."
+              return 1
+            fi
+
+            updated_model=$(printf '%s' "$update_response" | jq -r '.model.id // .model // empty')
+            updated_version=$(printf '%s' "$update_response" | jq -r '.version // empty')
+            if [ "$updated_model" != "$AGENT_MODEL" ]; then
+              echo "Weekly managed-agent model update returned ${updated_model:-unknown}, expected ${AGENT_MODEL}."
+              return 1
+            fi
+
+            echo "Updated weekly managed-agent model to ${updated_model} (version ${updated_version})."
+            return 0
+          }
+
+          run_agent_attempt() {
+            local attempt="$1"
+            local prompt="$PROMPT"
+            local body
+            local session_id
+            local status
+            local i
+
+            if [ "$attempt" != "1" ]; then
+              prompt="${PROMPT}
+
+          RETRY CONTEXT:
+          - A previous managed-agent session for this workflow run ended before a fresh Notion weekly briefing appeared.
+          - Re-run the full weekly strategy pass now for ${RUN_MODE}, write the briefing, and keep working until readback confirms today's Weekly briefing was edited after ${RUN_STARTED_AT}.
+          - Honor the current Write actions setting (${WRITE_ACTIONS}) when writing proposed actions, outcome reviews, or expired monitor closures.
+          - Do not skip the write because an earlier weekly briefing exists."
+            fi
+
+            if ! session_id=$(curl -sf -X POST "https://api.anthropic.com/v1/sessions" \
+              -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "anthropic-beta: managed-agents-2026-04-01" \
+              -H "content-type: application/json" \
+              -d "{
+                \"agent\": \"${AGENT_ID}\",
+                \"environment_id\": \"${ENVIRONMENT_ID}\"
+              }" | jq -r '.id'); then
+              echo "Managed-agent weekly session create request failed on attempt ${attempt}."
+              return 1
+            fi
+
+            if [ -z "$session_id" ] || [ "$session_id" = "null" ]; then
+              echo "Failed to create weekly managed-agent session on attempt ${attempt}."
+              return 1
+            fi
+            echo "Weekly session attempt ${attempt}: $session_id"
+
+            body=$(jq -n --arg p "$prompt" \
+              '{events: [{type: "user.message", content: [{type: "text", text: $p}]}]}')
+
+            if ! curl -sf -X POST "https://api.anthropic.com/v1/sessions/${session_id}/events" \
+              -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+              -H "anthropic-version: 2023-06-01" \
+              -H "anthropic-beta: managed-agents-2026-04-01" \
+              -H "content-type: application/json" \
+              -d "$body" > /dev/null; then
+              echo "Failed to send prompt event to weekly managed-agent session ${session_id}."
+              dump_session_summary "$session_id"
+              return 1
+            fi
+
+            echo "Weekly prompt sent for attempt ${attempt}. Polling..."
+
+            for i in $(seq 1 38); do
+              sleep 30
+              if ! status=$(curl -sf "https://api.anthropic.com/v1/sessions/${session_id}" \
+                -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+                -H "anthropic-version: 2023-06-01" \
+                -H "anthropic-beta: managed-agents-2026-04-01" \
+                | jq -r '.status // "unknown"'); then
+                echo "Failed to poll weekly managed-agent session ${session_id} on attempt ${attempt} poll $i."
+                dump_session_summary "$session_id"
+                return 1
+              fi
+
+              echo "Attempt ${attempt} poll $i: $status"
+
+              if verify_fresh_weekly_briefing "attempt ${attempt} poll $i"; then
+                return 0
+              fi
+
+              case "$status" in
+                idle)
+                  if handle_idle_requires_action "$session_id"; then
+                    sleep 5
+                    continue
+                  fi
+                  echo "Weekly agent session ${session_id} ended or paused without a fresh weekly Notion briefing edited after $RUN_STARTED_AT."
+                  dump_session_summary "$session_id"
+                  return 1
+                  ;;
+                completed|ended)
+                  echo "Weekly agent session ${session_id} ended without a fresh weekly Notion briefing edited after $RUN_STARTED_AT."
+                  dump_session_summary "$session_id"
+                  return 1
+                  ;;
+                failed|error)
+                  echo "Weekly agent session ${session_id} failed without a fresh weekly Notion briefing edited after $RUN_STARTED_AT."
+                  dump_session_summary "$session_id"
+                  return 1
+                  ;;
+              esac
+            done
+
+            echo "Timed out waiting for a fresh weekly Notion briefing edited after $RUN_STARTED_AT in session ${session_id}."
+            dump_session_summary "$session_id"
+            return 1
+          }
+
+          MAX_AGENT_ATTEMPTS=2
+          if ! ensure_weekly_agent_model; then
+            echo "Unable to align weekly managed-agent model to ${AGENT_MODEL}; aborting before session create."
+            exit 1
+          fi
+
+          for attempt in $(seq 1 "$MAX_AGENT_ATTEMPTS"); do
+            if run_agent_attempt "$attempt"; then
+              exit 0
+            fi
+
+            if [ "$attempt" -lt "$MAX_AGENT_ATTEMPTS" ]; then
+              echo "Weekly managed-agent attempt ${attempt} produced no verified writeback; retrying once with a new session."
+              sleep 20
+            fi
+          done
+
+          echo "All ${MAX_AGENT_ATTEMPTS} weekly managed-agent attempts ended without a verified fresh weekly Notion briefing."
+          exit 1

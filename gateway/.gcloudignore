@@ -1,0 +1,7 @@
+.gcloudignore
+.git
+.gitignore
+deploy.sh
+README.md
+__pycache__/
+*.pyc
